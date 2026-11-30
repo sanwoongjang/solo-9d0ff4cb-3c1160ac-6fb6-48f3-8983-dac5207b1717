@@ -51,12 +51,12 @@
 
   <!-- 回包故障注入 -->
   <section class="card">
-    <h2>③ 回包注入（一次性，作用于下一次 /metrics）</h2>
+    <h2>③ 回包注入（一次性，按 FIFO 由后续 /metrics 请求领走）</h2>
     <div class="fault-row">
       <label>延后秒数
         <input type="number" id="delay-seconds" min="0.5" max="20" step="0.5" value="2">
       </label>
-      <button id="btn-delay">让下一次回包延后</button>
+      <button id="btn-delay">让下一次回包延后（可连点入队多笔）</button>
     </div>
     <div class="fault-row">
       <button id="btn-fail" class="danger">让下一次回包失败（HTTP 500）</button>

@@ -1,32 +1,41 @@
-"""告警解除演练台（服务换实例场景）。
+"""告警解除演练台（服务换实例场景）——异步版。
 
 页面与逻辑全部在本文件内：
 - 两个样例实例（A/B）轮流挂在同一个 HTTP 地址（/metrics）上，以 Prometheus
   文本格式暴露 requests_total / failures_total；
-- 后台抓取线程真正通过 HTTP 请求该地址；每轮（一次切换周期）最多一笔抓取在途；
+- /metrics 是 async 处理器：多笔慢回包各自 await asyncio.sleep()，等待全部
+  发生在同一个事件循环上，不占用请求线程。并发慢回包从 2 笔增到 20 笔时，
+  进程里用于等待的 OS 线程数保持不变（单 worker 下始终只有 1 个事件循环线程）；
+- 后台抓取协程通过 asyncio.open_connection 走真实 HTTP 请求该地址，
+  不再为每笔抓取单独开线程；每轮（一次切换周期）最多一笔抓取在途；
 - 每次切换开启新一轮，旧抓取即使晚到，也会因轮次号不匹配被整体丢弃，
   既不能建立基线也不能改动告警；
 - 用同一轮内相邻两个成功样本的计数增量计算错误率：
   失败增量 / 请求增量 > 5% 告警，<= 5% 解除；
 - 抓取失败 / 只有基线 / 无新增请求 => “待判断”，原告警状态保持不变。
+
+故障注入语义（异步改造后）：
+- 延迟是一次性 FIFO 队列：每次设置延迟入队一个元素，每笔 /metrics 请求
+  出队至多一个元素并按其设定秒数等待，因此多笔慢回包可同时等各自的时间；
+- 500 是一次性布尔开关：设了之后由下一笔 /metrics 请求领走并复位；
+- 同时设了延迟和 500 时，由下一笔请求一起领走，等完延迟再返回 500；
+- 成功回包使用“开始处理时”（出队后、等待前）快照的实例标签与计数器，
+  等候期间切换实例不影响该笔回包内容。
 """
 
 from __future__ import annotations
 
-import math
+import asyncio
 import os
 import re
 import threading
-import time
-import urllib.request
-import urllib.error
 from datetime import datetime
 
-from flask import Flask, jsonify, render_template, request
+from quart import Quart, jsonify, render_template, request
 
-app = Flask(__name__)
+app = Quart(__name__)
 
-# 抓取线程访问本进程的 /metrics；容器内与本地运行都走回环地址。
+# 抓取协程访问本进程的 /metrics；容器内与本地运行都走回环地址。
 SCRAPE_URL = os.environ.get("SCRAPE_URL", "http://127.0.0.1:5000/metrics")
 SCRAPE_TIMEOUT = float(os.environ.get("SCRAPE_TIMEOUT", "10"))
 RATE_THRESHOLD = 0.05  # 错误率 > 5% 告警，<= 5% 解除
@@ -46,8 +55,11 @@ _active_instance = "A"
 _round_id = 0
 _round = None  # 当前轮状态 dict
 
-# 一次性回包控制：下一次 /metrics 生效后自动复位
-_pending_delay = 0.0
+# 一次性回包控制：
+# - 延迟为 FIFO 队列，每个元素是一笔请求各自要等的秒数；
+# - 500 为布尔开关，由下一笔 /metrics 请求领走。
+# 两者都在请求“开始处理时”一起取出，因此可叠加在同一笔回包上。
+_pending_delays: list[float] = []
 _pending_fail = False
 
 # 全部抓取记录（含历史轮次，供界面展示“迟到回包”）
@@ -57,6 +69,9 @@ _logs: list[dict] = []
 
 # 全局告警：只能被“当前轮里的有效判定样本”改变；待判断/失败/迟到回包都不动它
 _alarm_active = False
+
+# 抓取协程的任务句柄：必须持有引用，避免任务被 GC 中途回收
+_scrape_tasks: set[asyncio.Task] = set()
 
 
 def _now() -> str:
@@ -87,37 +102,50 @@ def _new_round(reason: str) -> None:
 
 # 启动即有第 1 轮
 _new_round("启动")
-_log("info", "演练台启动，初始实例 A，第 1 轮开始（首份成功样本只做基线）")
+_log("info", "演练台启动（异步模式），初始实例 A，第 1 轮开始（首份成功样本只做基线）")
 
 
 # --------------------------------------------------------------------------
 # 模拟被监控服务：两个实例轮流占用的同一个 HTTP 地址
 # --------------------------------------------------------------------------
 @app.get("/metrics")
-def metrics():
-    """Prometheus 文本格式指标端点。
+async def metrics():
+    """Prometheus 文本格式指标端点（异步，等待不占线程）。
 
-    延迟与失败均为“一次性”开关，仅作用于下一次回包。
-    计数器在延迟结束后才读取，并带上当前实例标签，因此切换后迟到的回包
-    会体现为新实例的数据——抓取线程靠轮次号而不是靠数据内容识别它。
+    1) 进入请求时在锁内一次性“领走”本笔故障：出队一个延迟（若有）、
+       取出并复位 500 开关，同时对实例标签与计数器做快照；
+    2) 锁外 await asyncio.sleep()：多笔慢回包并发等待时只挂起协程，
+       事件循环线程可以继续服务普通指标/页面请求；
+    3) 回包内容（标签、计数）固定为开始处理时的快照，等候期间切换实例
+       不会改变本笔回包——抓取侧仍靠轮次号识别迟到回包。
     """
-    global _pending_delay, _pending_fail
+    global _pending_fail
     with _lock:
-        delay = _pending_delay
+        delay = _pending_delays.pop(0) if _pending_delays else 0.0
         will_fail = _pending_fail
-        _pending_delay = 0.0
         _pending_fail = False
         inst = _active_instance
         req = _instances[inst]["requests_total"]
         fail = _instances[inst]["failures_total"]
+
+    if delay > 0 or will_fail:
+        _log(
+            "info",
+            f"/metrics 开始处理：领走延迟 {delay:g}s"
+            + ("、500 开关" if will_fail else "")
+            + f"，快照实例 {inst}（计数 {req}/{fail}）",
+        )
+
     if delay > 0:
-        time.sleep(delay)
+        await asyncio.sleep(delay)
+
     if will_fail:
         return (
             "# 模拟抓取失败：服务端主动返回 500\n",
             500,
             {"Content-Type": "text/plain; charset=utf-8"},
         )
+
     body = (
         "# HELP http_requests_total 累计请求总数（按实例标签区分）\n"
         "# TYPE http_requests_total counter\n"
@@ -130,7 +158,7 @@ def metrics():
 
 
 # --------------------------------------------------------------------------
-# 抓取（scrape）：后台线程通过真实 HTTP 调用 /metrics
+# 抓取（scrape）：事件循环上的协程通过真实 HTTP 调用 /metrics
 # --------------------------------------------------------------------------
 def _parse_metrics(text: str) -> dict:
     """解析 Prometheus 文本，取出两个计数器与 instance 标签。"""
@@ -145,6 +173,91 @@ def _parse_metrics(text: str) -> dict:
         out[name] = int(value)
         out["instance_label"] = label_inst.group(1) if label_inst else None
     return out
+
+
+class _HTTPStatusError(Exception):
+    """收到非 2xx 回包（如 500）。"""
+
+    def __init__(self, code: int, body: bytes):
+        super().__init__(f"HTTP {code}")
+        self.code = code
+        self.body = body
+
+
+async def _http_get(url: str, timeout: float) -> tuple[int, str]:
+    """用 asyncio 底层套接字发一次真实 HTTP/1.1 GET。
+
+    全程运行在事件循环线程上，不引入额外线程；支持 Content-Length 与
+    chunked 两种传输方式，并在请求后主动关闭连接（Connection: close）。
+    """
+    m = re.match(r"^https?://([^/:]+)(?::(\d+))?(/.*)?$", url)
+    if not m:
+        raise ValueError(f"非法 URL：{url}")
+    host, port_s, path = m.groups()
+    port = int(port_s or 80)
+    path = path or "/"
+
+    reader, writer = await asyncio.wait_for(
+        asyncio.open_connection(host, port), timeout=timeout
+    )
+    try:
+        writer.write(
+            f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\n"
+            f"Connection: close\r\nAccept: */*\r\n\r\n".encode()
+        )
+        await writer.drain()
+
+        status_line = await asyncio.wait_for(reader.readline(), timeout=timeout)
+        if not status_line:
+            raise ConnectionError("对端关闭连接，未读到状态行")
+        parts = status_line.decode("latin-1").split()
+        if len(parts) < 2 or not parts[1].isdigit():
+            raise ValueError(f"非法状态行：{status_line!r}")
+        status_code = int(parts[1])
+
+        headers: dict[str, str] = {}
+        while True:
+            line = await asyncio.wait_for(reader.readline(), timeout=timeout)
+            if line in (b"\r\n", b"\n", b""):
+                break
+            if b":" in line:
+                k, v = line.decode("latin-1").split(":", 1)
+                headers[k.strip().lower()] = v.strip().lower()
+
+        if headers.get("transfer-encoding") == "chunked":
+            chunks: list[bytes] = []
+            while True:
+                size_line = await asyncio.wait_for(reader.readline(), timeout=timeout)
+                if not size_line:
+                    break
+                size = int(size_line.strip().split(b";", 1)[0], 16)
+                if size == 0:
+                    # 读完尾部（可能有 trailer，直到空行）
+                    while True:
+                        trailer = await asyncio.wait_for(reader.readline(), timeout=timeout)
+                        if trailer in (b"\r\n", b"\n", b""):
+                            break
+                    break
+                chunk = await asyncio.wait_for(reader.readexactly(size), timeout=timeout)
+                chunks.append(chunk)
+                await asyncio.wait_for(reader.readline(), timeout=timeout)  # 吞掉 CRLF
+            body = b"".join(chunks)
+        else:
+            length = int(headers.get("content-length", "0"))
+            if length > 0:
+                body = await asyncio.wait_for(reader.readexactly(length), timeout=timeout)
+            else:
+                body = await asyncio.wait_for(reader.read(), timeout=timeout)
+
+        if status_code >= 400:
+            raise _HTTPStatusError(status_code, body)
+        return status_code, body.decode("utf-8")
+    finally:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except (OSError, ConnectionError):
+            pass
 
 
 def _finish_scrape(scrape_id: int, round_id: int, ok: bool,
@@ -245,29 +358,32 @@ def _finish_scrape(scrape_id: int, round_id: int, ok: bool,
             )
 
 
-def _scrape_worker(scrape_id: int, round_id: int):
-    start = time.monotonic()
+async def _scrape_worker(scrape_id: int, round_id: int):
+    """抓取协程：真实 HTTP 请求 /metrics，回包后走统一判定入口。"""
+    loop = asyncio.get_running_loop()
+    start = loop.time()
     try:
-        with urllib.request.urlopen(SCRAPE_URL, timeout=SCRAPE_TIMEOUT) as resp:
-            text = resp.read().decode("utf-8")
-            status = resp.status
+        status, text = await _http_get(SCRAPE_URL, SCRAPE_TIMEOUT)
         parsed = _parse_metrics(text)
         if "http_requests_total" not in parsed or "http_failures_total" not in parsed:
             raise ValueError("回包缺少 http_requests_total / http_failures_total 指标")
-        elapsed = int((time.monotonic() - start) * 1000)
+        elapsed = int((loop.time() - start) * 1000)
         _finish_scrape(scrape_id, round_id, True, parsed, None, status, elapsed)
-    except urllib.error.HTTPError as exc:
-        elapsed = int((time.monotonic() - start) * 1000)
+    except _HTTPStatusError as exc:
+        elapsed = int((loop.time() - start) * 1000)
         _finish_scrape(scrape_id, round_id, False, None,
                        f"HTTP {exc.code}", exc.code, elapsed)
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-        elapsed = int((time.monotonic() - start) * 1000)
-        reason = f"超时（>{SCRAPE_TIMEOUT:g}s）" if isinstance(exc, TimeoutError) else str(exc)
-        _finish_scrape(scrape_id, round_id, False, None, reason, None, elapsed)
+    except (asyncio.TimeoutError, TimeoutError):
+        elapsed = int((loop.time() - start) * 1000)
+        _finish_scrape(scrape_id, round_id, False, None,
+                       f"超时（>{SCRAPE_TIMEOUT:g}s）", None, elapsed)
+    except (OSError, ValueError) as exc:
+        elapsed = int((loop.time() - start) * 1000)
+        _finish_scrape(scrape_id, round_id, False, None, str(exc), None, elapsed)
 
 
 @app.post("/api/scrape")
-def api_scrape():
+async def api_scrape():
     global _scrape_seq
     with _lock:
         if _round["in_flight_id"] is not None:
@@ -297,9 +413,9 @@ def api_scrape():
                 _scrapes.pop(old_id, None)
         _log("info", f"第 {round_id} 轮发起抓取 #{scrape_id}（目标实例 {_round['instance']}）")
 
-    threading.Thread(
-        target=_scrape_worker, args=(scrape_id, round_id), daemon=True
-    ).start()
+    task = asyncio.create_task(_scrape_worker(scrape_id, round_id))
+    _scrape_tasks.add(task)
+    task.add_done_callback(_scrape_tasks.discard)
     return jsonify({"ok": True, "scrape_id": scrape_id, "round_id": round_id})
 
 
@@ -307,8 +423,8 @@ def api_scrape():
 # 演练操作：加计数 / 切换实例 / 回包延迟或失败 / 重置
 # --------------------------------------------------------------------------
 @app.post("/api/incr")
-def api_incr():
-    body = request.get_json(silent=True) or {}
+async def api_incr():
+    body = await request.get_json(silent=True) or {}
     inst = body.get("instance")
     req = int(body.get("requests", 0) or 0)
     fail = int(body.get("failures", 0) or 0)
@@ -326,10 +442,11 @@ def api_incr():
 
 
 @app.post("/api/switch")
-def api_switch():
+async def api_switch():
     global _active_instance
+    body = await request.get_json(silent=True) or {}
+    target = body.get("instance")
     with _lock:
-        target = request.get_json(silent=True).get("instance") if request.get_json(silent=True) else None
         if target is not None and target not in _instances:
             return jsonify({"error": "instance 必须是 A 或 B"}), 400
         if target is None or target == _active_instance:
@@ -347,39 +464,41 @@ def api_switch():
 
 
 @app.post("/api/delay")
-def api_delay():
-    global _pending_delay
-    body = request.get_json(silent=True) or {}
+async def api_delay():
+    body = await request.get_json(silent=True) or {}
     seconds = float(body.get("seconds", 2))
     if not (0 < seconds <= 20):
         return jsonify({"error": "延迟秒数需在 (0, 20] 之间"}), 400
     with _lock:
-        _pending_delay = seconds
-        _log("info", f"已设置下一次 /metrics 回包延迟 {seconds:g} 秒（一次性）")
-        return jsonify({"ok": True, "pending_delay": _pending_delay})
+        _pending_delays.append(seconds)
+        _log("info", f"已将延迟 {seconds:g} 秒入队（一次性，当前队列 {len(_pending_delays)} 笔，"
+                     f"由后续 /metrics 请求按 FIFO 各领一笔）")
+        return jsonify({"ok": True, "pending_delay": _pending_delays[0],
+                        "pending_delays": list(_pending_delays)})
 
 
 @app.post("/api/fail")
-def api_fail():
+async def api_fail():
     global _pending_fail
     with _lock:
         _pending_fail = True
-        _log("warn", "已设置下一次 /metrics 回包返回 500（一次性）")
+        _log("warn", "已设置下一次 /metrics 回包返回 500（一次性，由下一笔请求领走）")
         return jsonify({"ok": True, "pending_fail": True})
 
 
 @app.post("/api/clear-faults")
-def api_clear_faults():
-    global _pending_delay, _pending_fail
+async def api_clear_faults():
+    global _pending_fail
     with _lock:
-        _pending_delay, _pending_fail = 0.0, False
-        _log("info", "已清除尚未生效的延迟/失败开关")
+        _pending_delays.clear()
+        _pending_fail = False
+        _log("info", "已清除尚未生效的延迟队列/失败开关")
         return jsonify({"ok": True})
 
 
 @app.post("/api/reset")
-def api_reset():
-    global _alarm_active, _active_instance, _pending_delay, _pending_fail, _scrapes, _scrape_seq, _round_id
+async def api_reset():
+    global _alarm_active, _active_instance, _pending_fail, _scrapes, _scrape_seq, _round_id
     with _lock:
         # 抬高轮次号，使任何在途回包全部作废
         for inst in _instances.values():
@@ -387,7 +506,8 @@ def api_reset():
             inst["failures_total"] = 0
         _active_instance = "A"
         _alarm_active = False
-        _pending_delay, _pending_fail = 0.0, False
+        _pending_delays.clear()
+        _pending_fail = False
         _scrapes = {}
         _scrape_seq = 0
         _round_id = 0
@@ -404,7 +524,7 @@ def _snapshot_instances():
 
 
 @app.get("/api/state")
-def api_state():
+async def api_state():
     with _lock:
         scrape_list = [_scrapes[k] for k in sorted(_scrapes, reverse=True)]
         return jsonify({
@@ -415,18 +535,37 @@ def api_state():
             "round": dict(_round),
             "current_round_id": _round_id,
             "in_flight": _round["in_flight_id"] is not None,
-            "pending_delay": _pending_delay,
+            # pending_delay 为队首值，兼容旧前端；pending_delays 给出整队列
+            "pending_delay": _pending_delays[0] if _pending_delays else 0.0,
+            "pending_delays": list(_pending_delays),
             "pending_fail": _pending_fail,
             "scrapes": scrape_list,
             "logs": list(_logs),
         })
 
 
+@app.get("/api/runtime")
+async def api_runtime():
+    """运行时自检：进程内 OS 线程与事件循环任务数（验证慢回包不占线程）。"""
+    return jsonify({
+        "active_threads": threading.active_count(),
+        "thread_names": sorted(t.name for t in threading.enumerate()),
+        "asyncio_tasks": len(asyncio.all_tasks()),
+    })
+
+
 @app.get("/")
-def index():
-    return render_template("index.html")
+async def index():
+    return await render_template("index.html")
 
 
 if __name__ == "__main__":
-    # threaded=True：延迟回包期间界面仍可操作（例如切换实例开新轮）
-    app.run(host="0.0.0.0", port=5000, threaded=True)
+    # 单 worker：全部状态在同一进程内存里，慢回包的等待都挂在同一个事件循环上。
+    # 用 hypercorn 以 ASGI 方式运行本 Quart 应用。
+    from hypercorn.config import Config
+    from hypercorn.asyncio import serve
+
+    config = Config()
+    config.bind = ["0.0.0.0:5000"]
+    config.workers = 1
+    asyncio.run(serve(app, config))

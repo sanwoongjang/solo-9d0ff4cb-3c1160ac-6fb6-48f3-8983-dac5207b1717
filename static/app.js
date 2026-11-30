@@ -70,10 +70,13 @@ function render(state) {
     });
   });
 
-  // 故障开关状态
+  // 故障开关状态：延迟为一次性 FIFO 队列，每笔 /metrics 各领一笔
   const parts = [];
-  if (state.pending_delay > 0) parts.push(`延迟 ${state.pending_delay}s`);
-  if (state.pending_fail) parts.push("回包 500");
+  const delays = state.pending_delays || (state.pending_delay > 0 ? [state.pending_delay] : []);
+  if (delays.length) {
+    parts.push(`延迟队列 ${delays.length} 笔（${delays.map((d) => `${d}s`).join(" / ")}）`);
+  }
+  if (state.pending_fail) parts.push("回包 500（下一笔领走）");
   $("fault-state").textContent = parts.length ? `待生效：${parts.join("，")}` : "无待生效开关";
 
   // 抓取记录表

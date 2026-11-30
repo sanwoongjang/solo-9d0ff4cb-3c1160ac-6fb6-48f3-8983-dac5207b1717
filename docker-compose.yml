@@ -6,7 +6,7 @@ services:
     ports:
       - "5000:5000"
     environment:
-      # 抓取线程通过真实 HTTP 回环访问同一个 Flask 进程的 /metrics
+      # 抓取协程通过真实 HTTP 回环访问同一个 Quart 进程的 /metrics（单 worker 事件循环）
       SCRAPE_URL: http://127.0.0.1:5000/metrics
       SCRAPE_TIMEOUT: "10"
     restart: unless-stopped

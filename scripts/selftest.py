@@ -12,11 +12,16 @@
   8. 旧轮次迟到回包（延迟期间切换）被丢弃，不改基线/告警
   9. 切换实例本身不改变全局告警
  10. 重置后回到初始状态
+ 11. 并发慢回包（2 笔 / 20 笔）线程占用恒定、普通指标请求不被阻塞
+ 12. 多笔延迟各自计时、按 FIFO 顺序回包
+ 13. 同时设延迟和 500：下一笔请求一起领走，等完再返回 500
+ 14. 成功回包使用开始处理时的实例标签/计数快照，等候期间切换不变
 
 用法：python3 -I scripts/selftest.py [base_url]
 """
 import json
 import sys
+import threading
 import time
 import urllib.request
 import urllib.error
@@ -38,8 +43,24 @@ def call(method, path, body=None):
         return exc.code, json.loads(exc.read().decode())
 
 
+def metrics_get(timeout=15):
+    """直接 GET /metrics（真实 HTTP），返回 (http_status, body_text, 耗时ms)。"""
+    t0 = time.monotonic()
+    try:
+        with urllib.request.urlopen(BASE + "/metrics", timeout=timeout) as resp:
+            text = resp.read().decode("utf-8")
+            return resp.status, text, int((time.monotonic() - t0) * 1000)
+    except urllib.error.HTTPError as exc:
+        exc.read()
+        return exc.code, "", int((time.monotonic() - t0) * 1000)
+
+
 def state():
     return call("GET", "/api/state")[1]
+
+
+def runtime():
+    return call("GET", "/api/runtime")[1]
 
 
 def wait_complete(scrape_id, timeout=12):
@@ -68,6 +89,30 @@ def scrape_ok():
     status, data = call("POST", "/api/scrape")
     assert status == 200, (status, data)
     return data["scrape_id"], data["round_id"]
+
+
+def concurrent_metrics(n, delay, stagger=0.0):
+    """并发发起 n 笔直接 /metrics 请求，每笔都带独立延迟故障。
+
+    返回按“完成顺序”排列的结果列表：[(idx, status, elapsed_ms, body), ...]。
+    """
+    results = []
+    done = threading.Event()
+
+    def one(idx):
+        # 由主线程预先入队故障，这里只负责发请求
+        status, body, ms = metrics_get(timeout=delay + 10)
+        results.append((idx, status, ms, body))
+
+    threads = [threading.Thread(target=one, args=(i,)) for i in range(n)]
+    for t in threads:
+        t.start()
+        if stagger:
+            time.sleep(stagger)
+    for t in threads:
+        t.join(timeout=delay + 15)
+    done.set()
+    return results
 
 
 def main():
@@ -192,6 +237,151 @@ def main():
           and st["instances"]["B"]["failures_total"] == 0)
     check("无在途抓取", st["in_flight"] is False)
 
+    # ------------------------------------------------------------------
+    # 异步改造新增场景：直接对 /metrics 发真实 HTTP（不走 /api/scrape），
+    # 因此不受“每轮一笔在途”限制，可压并发慢回包。
+    # ------------------------------------------------------------------
+    print("== 场景11：并发慢回包（2 / 20 笔）线程占用恒定，普通请求不被阻塞 ==")
+    call("POST", "/api/reset")
+    call("POST", "/api/clear-faults")
+    base_rt = runtime()
+    base_threads = base_rt["active_threads"]
+    print(f"  基线活动线程数 = {base_threads}（{', '.join(base_rt['thread_names'])}）")
+
+    measured = {}
+    for n in (2, 20):
+        delay = 3.0
+        for _ in range(n):
+            call("POST", "/api/delay", {"seconds": delay})
+        # 所有请求几乎同时发出，各自在事件循环上 await
+        results = []
+        threads = []
+
+        def one():
+            results.append(metrics_get(timeout=delay + 10))
+
+        for _ in range(n):
+            t = threading.Thread(target=one)
+            threads.append(t)
+        t_start = time.monotonic()
+        for t in threads:
+            t.start()
+        time.sleep(1.2)  # 等全部进入等候窗口
+        rt = runtime()
+        measured[n] = rt["active_threads"]
+        # 等候窗口内的普通指标请求（无故障）应立即返回
+        t0 = time.monotonic()
+        fast_status, fast_body, _ = metrics_get(timeout=5)
+        fast_ms = int((time.monotonic() - t0) * 1000)
+        # 等候窗口内页面状态 API 也要可用（网页照常加计数/切换的基础）
+        st = state()
+        for t in threads:
+            t.join(timeout=delay + 12)
+        wall = int((time.monotonic() - t_start) * 1000)
+
+        ok_count = sum(1 for r in results if r[0] == 200)
+        slow_ok = all(r[2] >= (delay - 0.5) * 1000 for r in results)
+        print(f"  并发 {n:2d} 笔：活动线程={rt['active_threads']}，"
+              f"200 回包 {ok_count}/{n}，整批墙钟 {wall}ms，"
+              f"等候中普通 /metrics {fast_status} 用时 {fast_ms}ms")
+        check(f"{n} 笔慢回包全部 200 且各自等满 {delay:g}s",
+              ok_count == n and slow_ok, str((ok_count, n)))
+        check(f"{n} 笔并发时等待不新增 OS 线程",
+              rt["active_threads"] == base_threads,
+              f"{rt['active_threads']} != 基线 {base_threads}（{rt['thread_names']}）")
+        check(f"{n} 笔等候期间普通 /metrics 立即 200（<500ms）",
+              fast_status == 200 and fast_ms < 500, f"{fast_status}/{fast_ms}ms")
+        check(f"{n} 笔等候期间 /api/state 可用（网页不卡）",
+              st.get("current_round_id") is not None)
+        check(f"{n} 笔并发整体墙钟接近单笔延迟（非线性叠加）",
+              wall < delay * 1000 + 2500, f"wall={wall}ms")
+
+    check("并发从 2 笔增至 20 笔，等待线程数保持相同",
+          measured[2] == measured[20], str(measured))
+    call("POST", "/api/clear-faults")
+
+    print("== 场景12：多笔延迟各自计时，按 FIFO 顺序回包 ==")
+    call("POST", "/api/reset")
+    call("POST", "/api/clear-faults")
+    # 三笔延迟依次 3s / 1s / 1s；请求错峰发出以保证领故障顺序确定，
+    # 先发出的请求领长延迟，应最后完成。
+    for d in (3.0, 1.0, 1.0):
+        call("POST", "/api/delay", {"seconds": d})
+    order = []
+    lock = threading.Lock()
+
+    def one(idx):
+        status, _body, ms = metrics_get(timeout=12)
+        with lock:
+            order.append((idx, status, ms))
+
+    ts = [threading.Thread(target=one, args=(i,)) for i in range(3)]
+    for t in ts:
+        t.start()
+        time.sleep(0.2)  # 错峰 0.2s，确保按 0、1、2 的顺序领队列
+    for t in ts:
+        t.join(timeout=12)
+    finish_order = [idx for idx, _s, _ms in order]
+    print(f"  完成顺序（发出顺序为 0,1,2）：{finish_order}，耗时 {[m for _,_,m in order]}")
+    check("三笔回包均 200", all(s == 200 for _i, s, _m in order), str(order))
+    check("领 3s 的第 0 笔最后完成（FIFO 各自计时）", finish_order[-1] == 0, str(finish_order))
+    check("第 0 笔确实等待约 3s", order[finish_order.index(0)][2] >= 2500)
+
+    print("== 场景13：同时设延迟和 500，由下一笔请求一起领走，等完再 500 ==")
+    call("POST", "/api/reset")
+    call("POST", "/api/clear-faults")
+    call("POST", "/api/delay", {"seconds": 2})
+    call("POST", "/api/fail")
+    st = state()
+    check("设置后延迟队列与 500 开关并存",
+          st["pending_delays"] == [2.0] and st["pending_fail"] is True, str(st))
+    status500, _b, ms500 = metrics_get(timeout=8)
+    check("下一笔 /metrics 等完延迟后返回 500",
+          status500 == 500 and ms500 >= 1500, f"{status500}/{ms500}ms")
+    st = state()
+    check("一笔请求同时领走延迟与 500（均复位）",
+          st["pending_delays"] == [] and st["pending_fail"] is False, str(st))
+    status200, _b2, _ms2 = metrics_get(timeout=5)
+    check("再下一笔 /metrics 自动恢复 200", status200 == 200, str(status200))
+
+    print("== 场景14：成功回包用开始处理时的标签/计数快照，等候中切换不变 ==")
+    call("POST", "/api/reset")
+    call("POST", "/api/clear-faults")
+    call("POST", "/api/incr", {"instance": "A", "requests": 100, "failures": 7})
+    call("POST", "/api/delay", {"seconds": 3})
+    snap = {}
+
+    def slow_one():
+        status, body, ms = metrics_get(timeout=10)
+        snap.update(status=status, body=body, ms=ms)
+
+    t = threading.Thread(target=slow_one)
+    t.start()
+    time.sleep(1.0)  # 确保请求已进入等待
+    # 等候期间：网页操作照常——给 A 加计数、切到 B、给 B 加计数
+    call("POST", "/api/incr", {"instance": "A", "requests": 50, "failures": 0})
+    sw_status, sw = call("POST", "/api/switch", {})
+    call("POST", "/api/incr", {"instance": "B", "requests": 9, "failures": 1})
+    st_during = state()
+    check("等候期间可加计数并切换实例",
+          sw_status == 200 and st_during["active_instance"] == "B"
+          and st_during["instances"]["A"]["requests_total"] == 150
+          and st_during["instances"]["B"]["requests_total"] == 9,
+          str(st_during))
+    t.join(timeout=10)
+    check("慢回包最终 200", snap.get("status") == 200, str(snap))
+    check("回包实例标签为开始时的 A",
+          'instance="A"' in snap.get("body", ""), snap.get("body", "")[:120])
+    check("回包计数为开始时快照 100/7（不含等候期间的 +50）",
+          'http_requests_total{instance="A"} 100' in snap.get("body", "")
+          and 'http_failures_total{instance="A"} 7' in snap.get("body", ""),
+          snap.get("body", "")[:200])
+    # 迟到语义仍由抓取链路的轮次号保证（场景8 已覆盖），这里补一个直接核对：
+    # 当前已在 B 轮，而刚返回的是 A 标签快照
+    check("当前轮已是 B，旧标签回包不影响当前实例状态",
+          state()["active_instance"] == "B")
+
+    call("POST", "/api/clear-faults")
     print(f"\n结果：{PASS} 通过 / {FAIL} 失败")
     sys.exit(1 if FAIL else 0)
 
